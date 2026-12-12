@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "WorkBuddy 风格",
+    "description": "把 WorkBuddy 的人设、长期指令、记忆与技能带到 DSH：选一次数据目录即可导入，之后作为扩展追加到提示词，不改动 DSH 本体。",
+    "detail": "docs/DETAIL.md"
+  }
+}

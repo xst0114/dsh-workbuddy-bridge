@@ -1,0 +1,5 @@
+# dsh-workbuddy-bridge — WorkBuddy 风格的人设、指令、记忆与技能。
+# 只新增自己的行，不覆盖任何内置预设，也不改 profile 的其它配置。
+- insert:
+    - id: workbuddy-bridge
+      name: 'dsh-workbuddy-bridge'

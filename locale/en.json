@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "WorkBuddy style",
+    "description": "Brings WorkBuddy persona, standing instructions, memory and skills to DeepSeek Harness. Pick your data directory once to import, then everything is appended as an extension without changing DSH itself.",
+    "detail": "docs/DETAIL.md"
+  }
+}
