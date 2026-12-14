@@ -1,7 +1,7 @@
 {
   "name": "dsh-workbuddy-bridge",
-  "version": "0.1.0",
-  "description": "WorkBuddy-style persona, instructions, memory and skills for DeepSeek Harness, as an extension that leaves DSH itself untouched.",
+  "version": "0.2.4",
+  "description": "WorkBuddy-style persona, standing instructions, memory and skills for DeepSeek Harness. Adds per-scope memory write policies, byte-budgeted injection, fast target-driven compression (weakest reasoning effort, short prompts, 80% of the configured threshold, with an aggressive second pass when the first falls short), and optional conversation compaction that reaches the backend through agent-preset isolation. Leaves DSH itself untouched.",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
@@ -12,7 +12,9 @@
     "dsh-plugin",
     "workbuddy",
     "persona",
-    "memory"
+    "memory",
+    "memory-compression",
+    "skills"
   ],
   "engines": {
     "dsh": ">=0.2.2-rc.1 <0.4.0-0"

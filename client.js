@@ -106,10 +106,27 @@ window.__ModuleLoader__.load({
 .wbb-skill .name{font-weight:600;color:var(--dsw-alias-label-primary)}
 .wbb-skill .desc{color:var(--dsw-alias-label-secondary);margin-top:1px;line-height:1.5}
 
+/* 导入结果明细：紧贴在「选择目录并导入」按钮下方，让反馈出现在点击的位置 */.wbb-import-report{margin-top:10px;border:1px solid var(--dsw-alias-border-l1);
+  border-radius:8px;background:var(--dsw-alias-bg-layer-2);overflow:hidden}
+.wbb-ir-head{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:9px 12px;background:var(--dsw-alias-bg-layer-1);
+  border-bottom:1px solid var(--dsw-alias-border-l1)}
+.wbb-ir-title{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.wbb-ir-count{font-size:12px;color:var(--dsw-alias-state-success-primary);font-variant-numeric:tabular-nums}
+.wbb-ir-grid{padding:6px 12px}
+.wbb-ir-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;
+  padding:3px 0;font-size:12px;line-height:1.6}
+.wbb-ir-label{color:var(--dsw-alias-label-secondary)}
+.wbb-ir-val{color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
+/* 空项用 idle 色 + 虚线，一眼区分「有内容」与「没内容」，不必读文字 */
+.wbb-ir-row.empty .wbb-ir-val{color:var(--dsw-alias-state-idle-primary);opacity:.85}
+.wbb-ir-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:8px 12px;font-size:11.5px;color:var(--dsw-alias-label-secondary);
+  border-top:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}
+
 /* 技能开关列表 */
 .wbb-skill-list{margin-top:4px;border:1px solid var(--dsw-alias-border-l1);
-  border-radius:8px;overflow:hidden;background:var(--dsw-alias-bg-layer-2)}
-/* 总开关关掉时置灰，但保留用户已做的逐个选择（重新打开即恢复） */
+  border-radius:8px;overflow:hidden;background:var(--dsw-alias-bg-layer-2)}/* 总开关关掉时置灰，但保留用户已做的逐个选择（重新打开即恢复） */
 .wbb-skill-list.off{opacity:.45;pointer-events:none}
 .wbb-skill-head{display:flex;align-items:center;justify-content:space-between;gap:10px;
   padding:8px 12px;font-size:12px;color:var(--dsw-alias-label-secondary);
@@ -139,7 +156,34 @@ window.__ModuleLoader__.load({
 .wbb-save{position:sticky;bottom:0;padding:12px 0;background:linear-gradient(to top,var(--dsw-alias-bg-base) 70%,transparent);
   display:flex;gap:10px;align-items:center}
 .wbb-status{font-size:12.5px;color:var(--dsw-alias-label-secondary)}
+.wbb-status.ok{color:var(--dsw-alias-state-success-primary);font-weight:600}
+.wbb-status.err{color:var(--dsw-alias-state-error-primary);font-weight:600}
+
+/* 顶部「有未保存修改」条：改成文字后不点保存，刷新就丢了。
+   用 warn 色描边而不是整块填色，避免和错误提示混淆。 */
+.wbb-dirty-bar{display:flex;align-items:center;gap:9px;padding:9px 12px;margin-bottom:12px;
+  border:1px solid var(--dsw-alias-state-warn-primary);border-radius:8px;
+  background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent)}
+.wbb-dirty-dot{color:var(--dsw-alias-state-warn-primary);font-size:10px;line-height:1}
+.wbb-dirty-text{flex:1;font-size:12.5px;color:var(--dsw-alias-label-primary)}
+.wbb-btn.small{padding:4px 10px;font-size:12px}
 .wbb-count{font-size:12px;color:var(--dsw-alias-label-secondary);margin-left:auto}
+
+/* 写入策略：全局 / 项目两组并排，窄容器自动堆叠 */
+.wbb-policy-wrap{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+@media (max-width:640px){.wbb-policy-wrap{grid-template-columns:1fr}}
+.wbb-policy{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;
+  background:var(--dsw-alias-bg-layer-2);overflow:hidden}
+/* 该侧写入关闭时整块变淡，但仍可操作（要能重新打开） */
+.wbb-policy.off{opacity:.55}
+.wbb-policy-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;
+  padding:9px 12px;background:var(--dsw-alias-bg-layer-1);
+  border-bottom:1px solid var(--dsw-alias-border-l1)}
+.wbb-policy-title{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.wbb-policy-desc{font-size:11.5px;color:var(--dsw-alias-label-secondary);
+  margin-top:2px;line-height:1.5}
+.wbb-policy-body{padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.wbb-policy-body .wbb-field{margin:0}
 `
 
     /**
@@ -336,6 +380,18 @@ window.__ModuleLoader__.load({
       const [skillListLoading, setSkillListLoading] = useState(false)
       // 技能列表展开状态。默认收起 —— 十多个技能全列出来会把卡片撑很长。
       const [skillsOpen, setSkillsOpen] = useState(false)
+      // 导入结果明细：选完目录自动导入后，逐项记录填了多少字。
+      // 之前只弹一行提示且在页面最底部，用户视线在顶部，等于没反馈。
+      // 现在把结果留在导入卡片里，逐项列出，用户一眼能看到导入了什么。
+      const [imported, setImported] = useState(null)
+      // 有未保存修改：任何一次编辑都置真，保存成功后置假。
+      // 用户要求「保留保存按钮，但提醒未保存」——
+      // 所以不做自动保存，只把「改了没存」这件事显性化。
+      const [dirty, setDirty] = useState(false)
+      // dirty 的 ref 镜像：重读监听要判断「有没有未保存修改」，
+      // 但监听不该因为 dirty 变化而反复解绑重绑，所以读 ref。
+      const dirtyRef = useRef(false)
+      dirtyRef.current = dirty
       const [error, setError] = useState('')
 
       useEffect(() => { ensureStyle() }, [])
@@ -347,12 +403,45 @@ window.__ModuleLoader__.load({
           setConfig(j.config)
           setStyles(j.styles || [])
           setError('')
+          // 从磁盘刚读回来，此时内存与磁盘一致，不能算「未保存」。
+          setDirty(false)
         } catch (e) {
           setError('无法读取配置：' + (e && e.message ? e.message : e))
         }
       }, [])
 
       useEffect(() => { load() }, [load])
+
+      // 每次重新打开设置页都重读磁盘。
+      //
+      // 为什么需要：模型可能在我们不知情时自动写了全局记忆
+      // （area='global' + auto 模式），此时磁盘已经变了，
+      // 而设置页组件在 DSH 里是常驻的 —— 关掉再打开不会重新挂载，
+      // 不重读就会一直显示打开时的旧内容，用户一保存反而把模型写的覆盖掉。
+      //
+      // 两个触发点：
+      //   1. 页面重新可见（切走再切回、关闭再打开）
+      //   2. 窗口重新获得焦点（从别的应用切回来）
+      // 都只在**没有未保存修改**时才重读，避免覆盖用户正在编辑的内容。
+      useEffect(() => {
+        if (typeof document === 'undefined') return undefined
+
+        const reloadIfClean = () => {
+          // 有未保存修改时不动，否则会把用户正在编辑的内容冲掉
+          if (dirtyRef.current) return
+          load()
+        }
+
+        const onVisible = () => {
+          if (document.visibilityState === 'visible') reloadIfClean()
+        }
+        document.addEventListener('visibilitychange', onVisible)
+        window.addEventListener('focus', reloadIfClean)
+        return () => {
+          document.removeEventListener('visibilitychange', onVisible)
+          window.removeEventListener('focus', reloadIfClean)
+        }
+      }, [load])
 
       /**
        * 读取当前配置下的技能清单（含各自开关状态）。
@@ -392,8 +481,10 @@ window.__ModuleLoader__.load({
           })
           const j = await r.json()
           if (j && j.ok) setConfig(j.config)
+          return !!(j && j.ok)
         } catch {
           // 忽略：下次手动保存会补上
+          return false
         }
       }, [])
 
@@ -411,6 +502,8 @@ window.__ModuleLoader__.load({
       // 必须真正执行组件函数体才会暴露。
       const patch = useCallback((updater) => {
         setStatus('')
+        // 任何编辑都算「未保存修改」，让用户在页尾与顶部都能看到提示。
+        setDirty(true)
         setConfig((prev) => (typeof updater === 'function' ? updater(prev) : { ...prev, ...updater }))
       }, [])
 
@@ -437,7 +530,7 @@ window.__ModuleLoader__.load({
           skills: prev.skills.map((s) => s.name === name ? { ...s, enabled } : s),
           enabled: prev.skills.filter((s) => (s.name === name ? enabled : s.enabled)).length,
         } : prev)
-        if (next) saveQuiet(next)
+        if (next) saveQuiet(next).then((ok) => { if (ok) setDirty(false) })
       }, [patch, saveQuiet])
 
       /** 全开 / 全关。 */
@@ -453,7 +546,7 @@ window.__ModuleLoader__.load({
           skills: prev.skills.map((s) => ({ ...s, enabled })),
           enabled: enabled ? prev.skills.length : 0,
         } : prev)
-        if (next) saveQuiet(next)
+        if (next) saveQuiet(next).then((ok) => { if (ok) setDirty(false) })
       }, [patch, skillList, saveQuiet])
 
       const save = useCallback(async () => {
@@ -468,7 +561,8 @@ window.__ModuleLoader__.load({
           const j = await r.json()
           if (j && j.ok) {
             setConfig(j.config)
-            setStatus('已保存，新会话生效')
+            setDirty(false)
+            setStatus('已保存，下一轮对话生效')
           } else {
             setStatus('保存失败')
           }
@@ -497,28 +591,73 @@ window.__ModuleLoader__.load({
       const setSwitch = (key) => (value) =>
         patch((c) => ({ ...c, switches: { ...c.switches, [key]: value } }))
 
-      const importAll = () => {
-        if (!scan) return
-        patch((c) => ({
-          ...c,
-          identity: {
-            ...c.identity,
-            userName: scan.identity.userName || c.identity.userName,
-            userCallName: scan.identity.userCallName || c.identity.userCallName,
-            agentName: scan.identity.agentName || c.identity.agentName,
-            personality: scan.identity.personality || c.identity.personality,
-          },
-          instructions: scan.instructions || c.instructions,
-          memory: { ...c.memory, global: scan.memory || c.memory.global },
-          lastImport: { root: scan.root, at: new Date().toISOString() },
-        }))
-        setStatus('已填入表单，请确认后点保存')
+      /**
+       * 把扫描结果写入配置并立即落盘。
+       *
+       * 抽成独立函数，是因为「选目录后自动导入」和将来的重试都要用它。
+       * 返回真正写进配置的行数，供状态提示使用。
+       */
+      const applyScan = (s) => {
+        if (!s) return 0
+
+        // 关键：既更新内存，也立刻写盘。
+        //
+        // 曾经只调 patch()（只改内存），磁盘上一直是空的 ——
+        // 当场能看到内容，一旦刷新页面或重开设置页，load() 读回来还是全空。
+        // 而 patch 内部拿不到新值，所以这里自己算出 next 再交给 saveQuiet。
+        let next = null
+        patch((c) => {
+          next = {
+            ...c,
+            identity: {
+              ...c.identity,
+              userName: s.identity.userName || c.identity.userName,
+              userCallName: s.identity.userCallName || c.identity.userCallName,
+              agentName: s.identity.agentName || c.identity.agentName,
+              personality: s.identity.personality || c.identity.personality,
+            },
+            instructions: s.instructions || c.instructions,
+            memory: { ...c.memory, global: s.memory || c.memory.global },
+            lastImport: { root: s.root, at: new Date().toISOString() },
+          }
+          return next
+        })
+        // 导入是用户的明确决定，不该因为忘了点保存而丢掉。
+        // 手动微调仍按「点保存」提交。落盘失败就保留脏标记，提示还需手动保存。
+        if (next) saveQuiet(next).then((ok) => { if (ok) setDirty(false) })
+
+        // 逐项记录「填了什么、多少字」，让用户能核对、也知道哪里是空的。
+        // 空项明确标成「未导入」而不是 0 字 —— 0 字看起来像失败了。
+        const len = (v) => (typeof v === 'string' ? v.replace(/\s+/g, '').length : 0)
+        const rows = [
+          { label: '我的名字', value: s.identity.userName, field: 'userName' },
+          { label: '对我的称呼', value: s.identity.userCallName, field: 'userCallName' },
+          { label: '智能体名字', value: s.identity.agentName, field: 'agentName' },
+          { label: '人设设定', value: s.identity.personality, field: 'personality' },
+          { label: '长期指令', value: s.instructions, field: 'instructions' },
+          { label: '全局记忆', value: s.memory, field: 'memory' },
+        ].map((r) => ({ ...r, chars: len(r.value), empty: len(r.value) === 0 }))
+
+        const usable = Array.isArray(s.skills) ? s.skills.filter((x) => x.usable).length : 0
+        setImported({ rows, skills: usable, root: s.root, at: Date.now() })
+
+        return rows.filter((r) => !r.empty).length
       }
 
-      const doScan = async () => {
+      /**
+       * 选目录 → 扫描 → 直接导入。
+       *
+       * 以前要用户再点一次确认才写入，多一步且容易漏。
+       * 用户既然选了目录，就是要导入，所以合成一个动作。
+       */
+      const doImport = async () => {
         const root = await pickDirectory()
         if (!root) return
         setError('')
+        // 换数据源，旧明细先作废，否则会显示上一次的字数，与实际不符。
+        setImported(null)
+        setScan(null)
+        setStatus('正在读取 WorkBuddy 数据…')
         try {
           const r = await fetch(`${API}/scan`, {
             method: 'POST',
@@ -528,12 +667,17 @@ window.__ModuleLoader__.load({
           const j = await r.json()
           if (!j.ok) {
             setError((j.notes && j.notes[0]) || '该目录不可用')
-            setScan(null)
+            setStatus('')
             return
           }
           setScan(j.scan)
+          const filled = applyScan(j.scan)
+          setStatus(filled > 0
+            ? `已导入 ${filled} 项并保存，可在下方微调`
+            : '该目录里没有可导入的内容')
         } catch (e) {
           setError('扫描失败：' + (e && e.message ? e.message : e))
+          setStatus('')
         }
       }
 
@@ -568,17 +712,95 @@ window.__ModuleLoader__.load({
       const memory = config.memory || {}
       const skillsCfg = config.skills || {}
 
+      /**
+       * 一组写入策略控件（开关 + 模式 + 详略）。
+       *
+       * 全局与项目共用这套结构，只是默认值不同：
+       *   全局 —— 开 / 批准后写 / 默认详略（进每一轮对话，值得确认一次）
+       *   项目 —— 开 / 全自动 / 默认详略（只在本工作区，风险低）
+       *
+       * @param {'globalWrite'|'projectWrite'} key 配置字段名
+       * @param {string} title 小标题
+       * @param {string} desc  说明
+       */
+      const writePolicyBlock = (key, title, desc) => {
+        const p = memory[key] || {}
+        const setP = (field, value) => patch((c) => ({
+          ...c,
+          memory: { ...c.memory, [key]: { ...(c.memory?.[key] || {}), [field]: value } },
+        }))
+        return h('div', { className: 'wbb-policy' + (p.enabled === false ? ' off' : '') },
+          h('div', { className: 'wbb-policy-head' },
+            h('div', null,
+              h('div', { className: 'wbb-policy-title' }, title),
+              h('div', { className: 'wbb-policy-desc' }, desc),
+            ),
+            h('div', { className: 'wbb-row' },
+              h(Switch, {
+                checked: p.enabled !== false,
+                onChange: (v) => setP('enabled', v),
+                label: `${title}允许模型写入`,
+              }),
+              h('span', { className: 'wbb-hint' }, p.enabled === false ? '只读' : '可写'),
+            ),
+          ),
+          h('div', { className: 'wbb-policy-body' },
+            h(Field, { label: '写入模式' },
+              h('select', {
+                className: 'wbb-select',
+                value: p.mode || 'auto',
+                onChange: (e) => setP('mode', e.target.value),
+              },
+                h('option', { value: 'auto' }, '全自动：判断值得记就直接写'),
+                h('option', { value: 'approve' }, '批准后写：先用提问框问你一次'),
+                h('option', { value: 'off' }, '不写入：只在明确要求时写'),
+              )),
+            h(Field, { label: '写入详略' },
+              h('select', {
+                className: 'wbb-select',
+                value: p.level || 'normal',
+                onChange: (e) => setP('level', e.target.value),
+              },
+                h('option', { value: 'terse' }, '极简：只留结论，能省的字全省'),
+                h('option', { value: 'brief' }, '简略：要点 + 必要线索，一两句'),
+                h('option', { value: 'normal' }, '默认：结论与关键过程都记'),
+                h('option', { value: 'detailed' }, '详细：背景、取舍、踩坑全记'),
+              )),
+          ),
+        )
+      }
+
+      /** 全局 + 项目两组并排。 */
+      const writePolicyBlocks = () => [
+        h('div', { className: 'wbb-policy-wrap' },
+          writePolicyBlock(
+            'globalWrite',
+            '全局记忆写入',
+            '跨项目共享的偏好。会影响每一轮对话，所以默认「批准后写」。',
+          ),
+          writePolicyBlock(
+            'projectWrite',
+            '项目记忆写入',
+            '只存在当前工作区。默认「全自动」，记笔记不打断你。',
+          ),
+        ),
+        h('div', { className: 'wbb-hint' },
+          '详略只影响以后怎么写，不改已有内容。关掉写入后，该侧记忆保持只读，你自己仍可手填。'),
+      ]
+
       const pages = []
 
       // ---- 导入引导
+      //
+      // 选完目录就直接导入并保存，不再需要第二步确认：
+      // 用户既然点了「选择目录」，意图就是要导入。
       pages.push(h(Card, {
         key: 'import',
         title: '从 WorkBuddy 导入',
-        subtitle: '选择你的 WorkBuddy 数据目录（通常是用户目录下的 .workbuddy）',
+        subtitle: '选择你的 WorkBuddy 数据目录（通常是用户目录下的 .workbuddy），选中即导入',
       },
         h('div', { className: 'wbb-row' },
-          h('button', { className: 'wbb-btn primary', onClick: doScan }, '选择 WorkBuddy 目录'),
-          scan ? h('button', { className: 'wbb-btn', onClick: importAll }, '填入表单') : null,
+          h('button', { className: 'wbb-btn primary', onClick: doImport }, '选择目录并导入'),
         ),
         scan ? h(Note, { kind: 'ok' },
           `已识别：名字 ${scan.identity.agentName || '（空）'}｜` +
@@ -587,6 +809,39 @@ window.__ModuleLoader__.load({
           `指令 ${scan.instructions ? scan.instructions.length + ' 字' : '（空）'}｜` +
           `记忆 ${scan.memory ? scan.memory.length + ' 字' : '（空）'}｜` +
           `技能 ${scan.skills.filter((x) => x.usable).length} 个`
+        ) : null,
+
+        // 导入结果明细：出现在按钮正下方，
+        // 用户在点击的位置就能看到「填了什么、各多少字、哪些是空的」。
+        // 空项明确写出「未导入」，避免用户以为漏掉了。
+        imported ? h('div', { className: 'wbb-import-report' },
+          h('div', { className: 'wbb-ir-head' },
+            h('span', { className: 'wbb-ir-title' }, '已导入并保存，可在下方微调'),
+            h('span', { className: 'wbb-ir-count' },
+              `${imported.rows.filter((r) => !r.empty).length}/${imported.rows.length} 项`),
+          ),
+          h('div', { className: 'wbb-ir-grid' },
+            ...imported.rows.map((r) => h('div', {
+              key: r.field,
+              className: 'wbb-ir-row' + (r.empty ? ' empty' : ''),
+            },
+              h('span', { className: 'wbb-ir-label' }, r.label),
+              h('span', { className: 'wbb-ir-val' },
+                r.empty ? '未导入' : `${r.chars} 字`),
+            )),
+            imported.skills > 0
+              ? h('div', { className: 'wbb-ir-row' },
+                  h('span', { className: 'wbb-ir-label' }, '技能'),
+                  h('span', { className: 'wbb-ir-val' }, `${imported.skills} 个可用`))
+              : null,
+          ),
+          h('div', { className: 'wbb-ir-foot' },
+            '内容已写入下方对应文本框，可直接修改。',
+            h('button', {
+              className: 'wbb-link', type: 'button',
+              onClick: () => setImported(null),
+            }, '收起'),
+          ),
         ) : null,
         h('div', { className: 'wbb-hint' },
           '导入只读取一次，之后设置与记忆都存在 DSH 自己的配置里，与 WorkBuddy 独立。'),
@@ -685,7 +940,7 @@ window.__ModuleLoader__.load({
       },
         h(Field, {
           label: '全局长期记忆',
-          hint: '跨项目共享的偏好与结论。可手动编辑，也可由模型自动更新。',
+          hint: '跨项目共享的偏好与结论，注入到每一轮对话。可手动编辑；开启下方开关后模型也能追加。',
         },
           h('textarea', {
             className: 'wbb-textarea tall',
@@ -698,59 +953,131 @@ window.__ModuleLoader__.load({
           hint: '自动使用当前工作区的 .workbuddy/memory/ 目录，首次写入时才创建。无需配置。',
         },
           h('div', { className: 'wbb-path' }, '<工作区>\\.workbuddy\\memory\\')),
-        h(Field, { label: '自动写入模式' },
+
+        // ---- 写入策略：全局与项目各自一套（开关 / 模式 / 详略）----
+        //
+        // 为什么拆两组：全局记忆进每一轮对话、成本高、跨项目都受影响；
+        // 项目记忆只在本工作区，风险低。共用一个开关没法表达
+        // 「想记项目笔记但不想污染全局」这种正常需求。
+        ...writePolicyBlocks(),
+
+        // 记忆注入预算：用字节而不是「天数」。
+        // 天数只是间接指标（日志可长可短），字节数才直接对应上下文成本。
+        // 消费方式：从最新日志往回读，装满为止；单篇放不下就保留该篇尾部。
+        h(Field, {
+          label: '记忆注入预算（字节）',
+          hint: '每次对话自动带出的记忆总量上限：MEMORY.md 优先全文，日志从最新往回填，装满为止。'
+            + '约 1000 字节 ≈ 500 汉字。更早的内容让模型用 wb_recall 按需读取。',
+        },
+          h('div', { className: 'wbb-row' },
+            h('input', {
+              className: 'wbb-input',
+              type: 'number',
+              min: 1000,
+              max: 40000,
+              step: 1000,
+              value: memory.residentBudgetBytes ?? 4000,
+              onChange: (e) => patch((c) => ({
+                ...c,
+                memory: {
+                  ...c.memory,
+                  residentBudgetBytes: Math.max(1000, Number(e.target.value) || 4000),
+                },
+              })),
+            }),
+            h('span', { className: 'wbb-hint' },
+              `约 ${Math.round((memory.residentBudgetBytes ?? 4000) / 2)} 汉字`),
+          )),
+
+        // ---- 压缩设置 ----
+        // 压缩是「原地瘦身」：全局记忆压全局记忆，MEMORY.md 压自己，各压各的。
+        // 日志不参与 —— 它们按预算从最新往回读，旧的根本不进上下文。
+        h(Field, {
+          label: '压缩方式',
+          hint: '在输入框左侧「+」菜单里点「压缩全局记忆」或「压缩项目记忆」时使用。',
+        },
           h('select', {
             className: 'wbb-select',
-            value: memory.writeMode || 'approve',
-            onChange: (e) => patch((c) => ({ ...c, memory: { ...c.memory, writeMode: e.target.value } })),
+            value: memory.compress?.engine || 'model',
+            onChange: (e) => patch((c) => ({
+              ...c,
+              memory: { ...c.memory, compress: { ...(c.memory?.compress || {}), engine: e.target.value } },
+            })),
           },
-            h('option', { value: 'auto' }, '全自动：判断值得记就写，不打断'),
-            h('option', { value: 'approve' }, '批准后写（默认）：先提议，确认后落盘'),
-            h('option', { value: 'turnEnd' }, '会话收尾写：任务结束时集中写'),
-            h('option', { value: 'off' }, '关闭：只在你明确要求时写'),
+            h('option', { value: 'model' }, '模型语义压缩：去重合并、保留结论，会消耗对话 token'),
+            h('option', { value: 'rules' }, '程序规则压缩：只去重复行与空行，零 token'),
           )),
-        h(Field, { label: '允许模型写全局记忆' },
+        h(Field, {
+          label: '压缩后顺带压缩对话上下文',
+          hint: '开启后，压缩完记忆会自动再压缩一次当前对话。注意：对话前面的细节会变成摘要。',
+        },
           h('div', { className: 'wbb-row' },
             h(Switch, {
-              checked: memory.globalWritable !== false,
-              onChange: (v) => patch((c) => ({ ...c, memory: { ...c.memory, globalWritable: v } })),
-              label: '允许模型写全局记忆',
+              checked: memory.compress?.compactContextAfter !== false,
+              onChange: (v) => patch((c) => ({
+                ...c,
+                memory: { ...c.memory, compress: { ...(c.memory?.compress || {}), compactContextAfter: v } },
+              })),
+              label: '压缩后顺带压缩对话上下文',
             }),
-            h('span', { className: 'wbb-hint' }, memory.globalWritable !== false ? '开启' : '只读'),
+            h('span', { className: 'wbb-hint' },
+              memory.compress?.compactContextAfter !== false ? '开启' : '关闭'),
           )),
-        // 记忆写入详略：控制「以后记多细」。
-        // 只影响新写入，不改已有记忆 —— 避免自动压缩把意思改坏。
+
+        // 自动压缩：每次写入后判断体积，超过上限就地压一次。
+        // 0 = 不设限（关闭）。用户要求默认全局 2000、项目 1000。
         h(Field, {
-          label: '记忆详略',
-          hint: '控制以后写记忆时记多细。越简省 token，越详日后越好查。只影响新写入，不改已有内容。',
+          label: '自动压缩阈值',
+          hint: '每次写入记忆后检查体积，超过阈值就地压缩一次。填 0 表示不设限。'
+            + '压缩引擎跟随上面的「压缩方式」。',
         },
-          h('select', {
-            className: 'wbb-select',
-            value: memory.level || 'normal',
-            onChange: (e) => patch((c) => ({ ...c, memory: { ...c.memory, level: e.target.value } })),
-          },
-            h('option', { value: 'terse' }, '极简：只留结论，能省的字全省'),
-            h('option', { value: 'brief' }, '简略：要点 + 必要线索，一两句'),
-            h('option', { value: 'normal' }, '默认：结论与关键过程都记（推荐）'),
-            h('option', { value: 'detailed' }, '详细：背景、取舍、踩坑全记，日后好查'),
+          h('div', { className: 'wbb-row' },
+            h('span', { className: 'wbb-hint' }, '全局'),
+            h('input', {
+              className: 'wbb-input',
+              type: 'number',
+              min: 0,
+              max: 100000,
+              step: 500,
+              value: memory.compress?.autoGlobalBytes ?? 2000,
+              onChange: (e) => patch((c) => ({
+                ...c,
+                memory: {
+                  ...c.memory,
+                  compress: {
+                    ...(c.memory?.compress || {}),
+                    autoGlobalBytes: Math.max(0, Number(e.target.value) || 0),
+                  },
+                },
+              })),
+            }),
+            h('span', { className: 'wbb-hint' }, '字节'),
           )),
-        h(Field, {
-          label: '自动带出的日志天数',
-          hint: '每次会话开始时，自动带出当前工作区最近几天的日志。更早的内容让模型按需读取。',
-        },
-          h('input', {
-            className: 'wbb-input',
-            type: 'number',
-            min: 0,
-            max: 30,
-            value: memory.recentDays ?? 3,
-            onChange: (e) => patch((c) => ({
-              ...c, memory: { ...c.memory, recentDays: Number(e.target.value) || 0 },
-            })),
-          })),
+          h('div', { className: 'wbb-row' },
+            h('span', { className: 'wbb-hint' }, '项目'),
+            h('input', {
+              className: 'wbb-input',
+              type: 'number',
+              min: 0,
+              max: 100000,
+              step: 500,
+              value: memory.compress?.autoProjectBytes ?? 1000,
+              onChange: (e) => patch((c) => ({
+                ...c,
+                memory: {
+                  ...c.memory,
+                  compress: {
+                    ...(c.memory?.compress || {}),
+                    autoProjectBytes: Math.max(0, Number(e.target.value) || 0),
+                  },
+                },
+              })),
+            }),
+            h('span', { className: 'wbb-hint' }, '字节'),
+          )),
         h(Note, { kind: 'warn' },
           '注意：不要在 WorkBuddy 与 DSH 中同时修改同一个工作区的记忆文件，后写的会覆盖先写的。'),
-      ))
+      )
 
       // ---- ④ 技能
       //
@@ -849,13 +1176,37 @@ window.__ModuleLoader__.load({
         h(Note, { kind: 'info' },
           '本插件是 DSH 的扩展：只追加内容，不改动 DSH 本体、内置预设或 AGENTS.md。' +
           '四个分区可独立开关，关闭后对应内容不再注入。'),
+        // 顶部固定「有未保存修改」条：用户改了一堆文字却忘了点保存时，
+        // 刷新就会丢。放在最上面，滚动到哪里都能看到。
+        dirty
+          ? h('div', { className: 'wbb-dirty-bar' },
+              h('span', { className: 'wbb-dirty-dot' }, '●'),
+              h('span', { className: 'wbb-dirty-text' }, '有未保存的修改，刷新页面会丢失'),
+              h('button', {
+                className: 'wbb-btn primary small',
+                disabled: busy,
+                onClick: save,
+              }, busy ? '保存中…' : '立即保存'),
+            )
+          : null,
+
         error ? h(Note, { kind: 'err' }, error) : null,
         ...pages,
         h('div', { className: 'wbb-save' },
           h('button', { className: 'wbb-btn primary', disabled: busy, onClick: save },
-            busy ? '保存中…' : '保存设置'),
-          h('button', { className: 'wbb-btn', onClick: () => setScan(null) }, '清除预览'),
-          h('span', { className: 'wbb-status' }, status || ''),
+            busy ? '保存中…' : dirty ? '保存设置 ●' : '保存设置'),
+          h('button', {
+            className: 'wbb-btn',
+            onClick: () => { setScan(null); setImported(null) },
+          }, '清除预览'),
+          // 状态提示按语义上色：成功绿、失败红，不能只靠读一小行灰字。
+          status
+            ? h('span', {
+                className: 'wbb-status' +
+                  (status.includes('失败') ? ' err' : '') +
+                  (status.includes('已保存') || status.includes('导入') ? ' ok' : ''),
+              }, status)
+            : null,
         ),
       )
     }

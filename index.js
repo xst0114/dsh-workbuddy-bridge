@@ -12,7 +12,9 @@
  *   - 四个开关任一关闭，对应部分完全不注册
  */
 
-import { loadConfig, saveConfig, configDir, readConfigSync } from './lib/store.js'
+import { existsSync, readFileSync, writeFileSync, copyFileSync, mkdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { loadConfig, saveConfig, configDir, readConfigSync, appendGlobalMemory } from './lib/store.js'
 import {
   scanRoot,
   looksLikeWorkBuddyRoot,
@@ -25,7 +27,9 @@ import {
   readWorkspaceMemorySync,
   buildMemoryContext,
   appendDailyLog,
-  writeProjectMemory,
+  appendProjectMemory,
+  rewriteProjectMemory,
+  guardShrink,
   workspaceStatus,
   memoryDir,
 } from './lib/workspace-memory.js'
@@ -34,7 +38,16 @@ import {
   buildInstructionsText,
   buildGlobalMemoryText,
   buildWorkspaceMemorySection,
+  buildWritePolicyText,
 } from './lib/prompt.js'
+import { normalizeWriteMode } from './lib/memory-level.js'
+import {
+  compressByRules,
+  buildCompressPrompt,
+  cleanModelOutput,
+  worthCompressing,
+  pickWeakestEffort,
+} from './lib/compress.js'
 import { STYLES } from './styles.js'
 
 const NS = 'workbuddy-bridge'
@@ -47,6 +60,8 @@ const ORDER_INSTRUCTIONS = 5100
 const ORDER_GLOBAL_MEMORY = 5200
 const ORDER_WORKSPACE_GUIDE = 5300
 const ORDER_WORKSPACE_BODY = 5400
+// 写入策略排在记忆正文之前，紧贴记忆指南
+const ORDER_WRITE_POLICY = 5250
 
 const CONFIG_TARGET = { kind: 'config' }
 
@@ -140,6 +155,299 @@ export function apply(ctx) {
   const current = makeConfigReader()
   const cachedConfig = makeSyncConfigReader()
 
+  // ------------------------------------------------------------ 压缩（共用）
+  //
+  // 放在 apply 作用域而不是某个 ctx.inject 内部：手动指令和「写入后自动压缩」
+  // 都要用它。若定义在指令回调里，工具那边就够不着了。
+  //
+  // 引擎跟随设置（用户要求）：自动压缩不单独用规则，
+  // 因为写入必然发生在对话中，模型额度不是问题。
+
+  /**
+   * 推理档位缓存。
+   *
+   * 查一次 `resolveModelInfo` 要走适配器（可能含网络请求），一次压缩要调两次
+   * 模型（首遍 + 未达标时的二次），不缓存就白等两遍。缓存按「provider/model」
+   * 存最弱档，进程内有效即可 —— 档位是模型能力，不会中途变。
+   */
+  const effortCache = new Map()
+
+  /**
+   * 压缩一段记忆文本。
+   *
+   * @param {'global'|'project'} kind
+   * @param {string} original
+   * @param {object} config
+   * @param {AbortSignal} [signal]
+   * @param {{targetBytes?: number, mode?: 'normal'|'aggressive'}} [opts]
+   *   targetBytes 会把目标写进提示词，让模型一开始就选对力度；
+   *   mode='aggressive' 用于二次压缩。
+   * @returns {Promise<{ok: boolean, text?: string, stats?: object, fellBack?: boolean, error?: string}>}
+   */
+  const compressText = async (kind, original, config, signal, opts = {}) => {
+    const engine = config.memory?.compress?.engine === 'rules' ? 'rules' : 'model'
+
+    if (engine === 'rules') {
+      const r = compressByRules(original)
+      return { ok: true, text: r.text, stats: r }
+    }
+
+    // 模型语义压缩：用当前默认模型，最小上下文（不挂工具、不带历史）
+    const llm = ctx.get?.('llm') ?? null
+    if (!llm || typeof llm.stream !== 'function') {
+      // 没有 llm 服务就退回规则压缩，而不是直接失败 ——
+      // 触发压缩的人要的是结果，不是报错。
+      const r = compressByRules(original)
+      return { ok: true, text: r.text, stats: r, fellBack: true }
+    }
+
+    let sel = null
+    try {
+      sel = ctx.get?.('agentDefaultModel')?.currentSelection?.() ?? null
+    } catch {
+      sel = null
+    }
+    if (!sel?.provider || !sel?.model) {
+      const r = compressByRules(original)
+      return { ok: true, text: r.text, stats: r, fellBack: true }
+    }
+
+    // 推理档位压到最弱（用户要求：快速、简单、省 token）。
+    //
+    // 以前是沿用它：会话用什么档位，压缩就用什么档位 —— 等于让模型用
+    // 会话当前档位来做改写。本机 deepseek-v4.1-flash 默认就是 high，
+    // 压一段几百字节的笔记也要先思考一大段，既慢又费思考 token。
+    // 压缩不需要深思，取模型支持的最弱档。
+    //
+    // 拿不到模型元信息时不传这个字段（沿用适配器默认），不要瞎猜档位名 ——
+    // 不支持的档位会被 resolveCallConfig 直接拒绝，整次压缩就失败了。
+    let effort = null
+    const cacheKey = `${sel.provider}/${sel.model}`
+    if (effortCache.has(cacheKey)) {
+      effort = effortCache.get(cacheKey)
+    } else {
+      try {
+        const info = await llm.resolveModelInfo?.(sel.provider, sel.model, signal)
+        effort = pickWeakestEffort(info) ?? null
+      } catch {
+        effort = null
+      }
+      effortCache.set(cacheKey, effort)
+    }
+
+    const prompt = buildCompressPrompt(
+      kind, original, opts.targetBytes, opts.mode ?? 'normal', opts.recentLogs,
+    )
+
+    /**
+     * 发一次请求收全文。
+     *
+     * 单独抽出来是为了「档位不被接受时降级重试」：
+     * 我们挑的档位如果适配器不认（配置里把这个档删了、换了模型等），
+     * resolveCallConfig 会直接拒；这时不带档位再发一次即可，
+     * 不能因为一个可选的加速参数让整次压缩失败。
+     */
+    const run = async (useEffort) => {
+      let text = ''
+      const stream = llm.stream({
+        provider: sel.provider,
+        model: sel.model,
+        ...(useEffort ? { reasoningEffort: useEffort } : {}),
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        signal,
+      })
+      for await (const chunk of stream) {
+        if (chunk?.type === 'text-delta') text += chunk.text ?? ''
+        if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') {
+          const err = new Error(chunk.reason.failure?.message || '模型调用失败')
+          err.llmRejected = true
+          throw err
+        }
+        if (chunk?.type === 'finish' && chunk.reason?.kind === 'aborted') {
+          const err = new Error('已取消')
+          err.aborted = true
+          throw err
+        }
+      }
+      return text
+    }
+
+    try {
+      out = await run(effort)
+    } catch (e) {
+      if (e?.aborted) return { ok: false, error: '已取消' }
+      if (!effort) return { ok: false, error: e?.message || String(e) }
+      // 带的档位被拒：清掉缓存，改不带档位再试一次
+      effortCache.delete(cacheKey)
+      try {
+        out = await run(null)
+      } catch (e2) {
+        return { ok: false, error: e2?.message || String(e2) }
+      }
+    }
+
+    const cleaned = cleanModelOutput(out)
+    if (!cleaned) return { ok: false, error: '模型没有返回内容' }
+    return { ok: true, text: cleaned }
+  }
+
+  /**
+   * 压缩到目标体积：先给目标、不够再来一次更激进的。
+   *
+   * 抽成共用函数，自动压缩与手动指令都走这一套 ——
+   * 否则两处逻辑容易分叉（曾经手动指令只要「变小」就写，
+   * 自动压缩要求 80%，同一个功能两种标准）。
+   *
+   * 规则压缩不重试：同样的输入必然得到同样的输出，重试纯浪费。
+   *
+   * @param {string} [cwd] 工作目录，用来读近期日志作为「哪些内容还活着」的判断依据
+   * @returns {Promise<{ok: boolean, text?: string, after?: number, passes?: number,
+   *                    fellBack?: boolean, stats?: object, error?: string}>}
+   */
+  const compressToTarget = async (kind, original, config, signal, targetBytes, cwd) => {
+    const before = Buffer.byteLength(original, 'utf8')
+
+    // 取近期日志作为窗口指导：用户要求「大致看一下某段信息在近期日志有没有用到」，
+    // 一直没再出现的条目多半已过时，可以删。这不是硬规则，只给模型参考。
+    // 只取最近 2 天且限 1500 字节，避免压缩请求本身变得很贵。
+    let recentLogs = ''
+    if (cwd) {
+      try {
+        const mem = readWorkspaceMemorySync(cwd, { budgetBytes: 1500 })
+        recentLogs = mem.recent
+          .slice(0, 2)
+          .map((r) => `### ${r.date}\n${r.text}`)
+          .join('\n\n')
+      } catch {
+        recentLogs = ''
+      }
+    }
+
+    let r = await compressText(kind, original, config, signal, { targetBytes, recentLogs })
+    if (!r.ok || !r.text) return { ok: false, error: r.error || '模型没有返回内容' }
+
+    let after = Buffer.byteLength(r.text, 'utf8')
+    let passes = 1
+
+    // 只有真走了模型才值得重试；退回规则压缩的没有第二次机会
+    if (Number.isFinite(targetBytes) && targetBytes > 0 && after > targetBytes && !r.fellBack) {
+      const r2 = await compressText(kind, original, config, signal, {
+        targetBytes,
+        mode: 'aggressive',
+        recentLogs,
+      })
+      if (r2.ok && r2.text) {
+        const after2 = Buffer.byteLength(r2.text, 'utf8')
+        if (after2 < after) {
+          r = r2
+          after = after2
+          passes = 2
+        }
+      }
+    }
+
+    return { ok: true, text: r.text, after, passes, fellBack: r.fellBack, stats: r.stats }
+  }
+
+
+  const writeWithBackup = (file, next) => {
+    try {
+      if (existsSync(file)) {
+        try {
+          copyFileSync(file, `${file}.bak`)
+        } catch {
+          // 备份失败不阻断
+        }
+      }
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, next, 'utf8')
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 自动压缩：写入成功后按体积判断，超限就地压一次。
+   *
+   * 触发时机是「每次写入后」（用户要求）。limit 为 0 表示不设限。
+   *
+   * 三种结局都会返回一句给用户看的说明：
+   *   - 压下去了      → 「（已自动压缩 A → B 字节）」
+   *   - 压不动        → 「（已超阈值 X 字节，但压缩没能减小，建议手动 /wb-compress-project）」
+   *   - 未超阈值/出错 → 空串（不打扰）
+   *
+   * 「压不动」必须说出来：规则压缩只删重复行与空行，对每条都不同的
+   * 真实笔记完全无效。真实事故是体积 2648 > 阈值 1000 却静默没反应，
+   * 用户以为功能坏了。宁可多一句提示，也不要静默。
+   *
+   * 失败必须静默 —— 它挂在 wb_remember 的返回路径上，
+   * 压缩出问题不能反过来让「记忆已写入」变成失败。
+   *
+   * @param {string} [cwd] 工作目录，用于取近期日志作「哪些内容还活着」的判断依据
+   * @returns {Promise<string>} 一行给用户看的说明（空串表示没动作）
+   */
+  const autoCompressIfNeeded = async (kind, file, signal, cwd) => {
+    try {
+      const config = await current()
+      const limit = kind === 'global'
+        ? Number(config.memory?.compress?.autoGlobalBytes ?? 0)
+        : Number(config.memory?.compress?.autoProjectBytes ?? 0)
+      if (!Number.isFinite(limit) || limit <= 0) return ''
+
+      let text = ''
+      try {
+        if (kind === 'global') {
+          text = String(config.memory?.global ?? '')
+        } else {
+          text = readFileSync(file, 'utf8')
+        }
+      } catch {
+        return ''
+      }
+      const before = Buffer.byteLength(text, 'utf8')
+      if (before <= limit) return ''
+
+      const cmd = kind === 'global' ? '/wb-compress-global' : '/wb-compress-project'
+      const over = before - limit
+
+      // 达标标准：必须降到阈值的 80% 以下（用户明确要求）。
+      // 留 20% 余量，下次写入不必立刻再压一遍。
+      const target = Math.floor(limit * 0.8)
+
+      // 一次调用完成「给目标 + 必要时二次压缩」
+      const res = await compressToTarget(kind, text, config, signal, target, cwd)
+      if (!res.ok) {
+        return `（已超阈值 ${over} 字节，压缩失败：${res.error}，建议手动 ${cmd}）`
+      }
+      const after = res.after
+      const passes = res.passes
+
+      if (after > target) {
+        const why = res.fellBack
+          ? '模型不可用，退回的规则压缩只能删重复行与空行'
+          : passes === 2
+            ? '已尝试两次（第二次更激进）仍未达标'
+            : '规则压缩只能删重复行与空行'
+        return `（已超阈值 ${over} 字节，压到 ${after} 字节，未达目标 ${target} 字节`
+          + `（阈值 ${limit} 的 80%）。${why}，这份记忆每条都不同，`
+          + `建议把「压缩方式」改成模型压缩，或手动 ${cmd}）`
+      }
+
+      if (kind === 'global') {
+        await saveConfig({ ...config, memory: { ...config.memory, global: res.text } })
+        invalidateAll(current, cachedConfig)
+      } else if (!writeWithBackup(file, res.text)) {
+        return `（已超阈值 ${over} 字节，压缩成功但写入失败，建议手动 ${cmd}）`
+      }
+      const extra = passes === 2 ? '（二次压缩）' : ''
+      return `（已自动压缩 ${before} → ${after} 字节${extra}）`
+    } catch {
+      // 自动压缩失败绝不影响写入结果
+      return ''
+    }
+  }
+
   // ---------------------------------------------------------------- 提示词
 
   // systemPrompt 不是必装服务：在缺少它的 profile 里插件应保持不激活而非抛错，
@@ -180,6 +488,17 @@ export function apply(ctx) {
           text: () => buildGlobalMemoryText(cachedConfig()),
         }),
       `${NS}: global memory context`,
+    )
+
+    // 写入策略：只有两套策略偏离默认态时才出现，常态下不占 token。
+    pctx.effect(
+      () =>
+        pctx.systemPrompt.section({
+          name: `${NS}:write-policy`,
+          order: ORDER_WRITE_POLICY,
+          text: () => buildWritePolicyText(cachedConfig()),
+        }),
+      `${NS}: write policy section`,
     )
   })
 
@@ -294,15 +613,18 @@ export function apply(ctx) {
                 if (cwdCache === undefined) cwdCache = resolveCwd(ctx, agent)
                 if (!cwdCache) return ''
 
-                const memory = readWorkspaceMemorySync(cwdCache, {
-                  recentDays: config.memory?.recentDays ?? 3,
-                })
+                // 预算只算一次，读取与组装共用同一个值：
+                // 如果读取用 A、组装再用 B，实际注入量就说不清了。
+                const budget = config.memory?.residentBudgetBytes ?? 4000
+                const memory = readWorkspaceMemorySync(cwdCache, { budgetBytes: budget })
                 return buildWorkspaceMemorySection(
                   cwdCache,
                   memory,
-                  config.memory?.residentBudgetBytes ?? 6000,
-                  // 写入详略档位：只影响「以后怎么记」，不改已有内容
-                  config.memory?.level,
+                  // 这里传 0 表示不再二次截断：预算已在读取阶段按「保住最新」消费过，
+                  // 再截一次会把刚保住的最新内容又切掉。
+                  0,
+                  // 工作区记忆用项目侧的详略档位（全局那套只影响全局记忆）
+                  config.memory?.projectWrite?.level,
                 )
               } catch {
                 // 提示词装配绝不能因为记忆读盘失败而整体失败
@@ -366,6 +688,70 @@ export function apply(ctx) {
 
   // ---------------------------------------------------------------- 工具
 
+  /**
+   * 用提问框征求一次写入同意（approve 模式的落点）。
+   *
+   * 用户要求：「像现在这样的提问框询问，而且应当是觉得值得写入全局的记忆才写，
+   * 不要太频繁」。所以这里只问一次、问得具体（把内容原文给用户看），
+   * 拿不到问答服务就当拒绝 —— 宁可不记，也不擅自改全局记忆。
+   *
+   * @returns {Promise<boolean>} 用户是否同意
+   */
+  async function askToWrite(tctx, area, text) {
+    // 每次都要重新取：问答服务可能尚未装载
+    let q = null
+    try {
+      q = tctx.get?.('userQuestions') ?? null
+    } catch {
+      return false
+    }
+    if (!q || typeof q.ask !== 'function') return false
+
+    const isGlobal = area === 'global'
+    const preview = text.length > 600 ? `${text.slice(0, 600)}…` : text
+
+    const options = [
+      { id: 'yes', label: isGlobal ? '写入全局记忆' : '写入工作区记忆' },
+      { id: 'no', label: '不用记' },
+    ]
+
+    try {
+      const answer = await q.ask({
+        title: isGlobal ? '要记住这条吗？（全局）' : '要记住这条吗？',
+        // 全局记忆会影响每个项目，说明写得更明确
+        description: isGlobal
+          ? '这条会写进全局记忆，之后每次对话都会带上。如果只是当前项目的细节，选「不用记」更合适。'
+          : '这条会写进当前工作区的记忆。',
+        questions: [{
+          id: 'write',
+          header: '确认写入',
+          question: `要写入记忆的内容：\n\n${preview}`,
+          options,
+        }],
+      })
+
+      // 回答形状容错：不同版本可能回 answers / selected / 直接数组
+      const pick = (a) => {
+        if (!a) return null
+        if (typeof a === 'string') return a
+        if (Array.isArray(a)) return a[0] ?? null
+        if (a.answers) {
+          const first = Array.isArray(a.answers) ? a.answers[0] : a.answers.write ?? a.answers
+          if (Array.isArray(first)) return first[0] ?? null
+          if (first && typeof first === 'object') return first.selected?.[0] ?? first.id ?? null
+          return first ?? null
+        }
+        return a.selected?.[0] ?? a.id ?? null
+      }
+
+      const chosen = pick(answer)
+      return chosen === 'yes'
+    } catch {
+      // 询问失败按拒绝处理
+      return false
+    }
+  }
+
   ctx.inject(['tools'], (tctx) => {
     tctx.effect(() => {
       const disposers = []
@@ -387,14 +773,24 @@ export function apply(ctx) {
                   logCount: { type: 'number' },
                   latestDate: { type: 'string' },
                   globalEnabled: { type: 'boolean' },
+                  globalPolicy: { type: 'string' },
+                  projectPolicy: { type: 'string' },
                 },
               },
               render: (_args, value) => textBlock(JSON.stringify(value, null, 2)),
             },
             async execute(_args, exec) {
               const config = await current()
+              const policyOf = (p) => `${p?.enabled === false ? '关' : '开'}/${normalizeWriteMode(p?.mode)}/${p?.level ?? 'normal'}`
+              const globalPolicy = policyOf(config.memory?.globalWrite)
+              const projectPolicy = policyOf(config.memory?.projectWrite)
               const cwd = resolveCwd(tctx, exec?.agent)
-              if (!cwd) return { workspaceDir: '', exists: false, projectBytes: 0, logCount: 0, latestDate: '', globalEnabled: false }
+              if (!cwd) {
+                return {
+                  workspaceDir: '', exists: false, projectBytes: 0, logCount: 0,
+                  latestDate: '', globalEnabled: false, globalPolicy, projectPolicy,
+                }
+              }
               const st = await workspaceStatus(cwd)
               return {
                 workspaceDir: st.dir,
@@ -403,6 +799,8 @@ export function apply(ctx) {
                 logCount: st.logCount,
                 latestDate: st.latestDate ?? '',
                 globalEnabled: Boolean(config.switches?.memory),
+                globalPolicy,
+                projectPolicy,
               }
             },
         }, {
@@ -415,8 +813,10 @@ export function apply(ctx) {
         tctx.tools.register({
             name: `${TOOL_PREFIX}remember`,
             description:
-              'Append one note to this workspace memory. Use it for results, decisions and pitfalls worth keeping across sessions. '
-              + 'How detailed the note should be is set by the user\'s memory-level preference shown in <workspace_memory>; follow it. '
+              'Append one note to memory. Use it for results, decisions and pitfalls worth keeping across sessions. '
+              + 'How detailed the note should be is set by the user\'s memory policy, shown in <workspace_memory> and <memory_write_policy>; follow it. '
+              + 'Default is this workspace; use area="global" only for preferences that apply to every project '
+              + '(and only when the user allows model-written global memory). '
               + 'The memory directory is created on first use.',
             parameters: {
               text: {
@@ -425,30 +825,99 @@ export function apply(ctx) {
               },
               area: {
                 type: 'string',
-                enum: ['daily', 'project'],
+                enum: ['daily', 'project', 'rewrite', 'global'],
                 description:
-                  'daily (default) appends to today log; project rewrites the curated MEMORY.md instead.',
+                  'daily (default) appends to today log; project APPENDS to the curated MEMORY.md; '
+                  + 'rewrite REPLACES MEMORY.md entirely (only for reorganizing the whole note); '
+                  + 'global appends a cross-project preference to the global memory (only when the user allows it).',
               },
             },
             output: {
               schema: {
                 type: 'object',
-                properties: { path: { type: 'string' } },
+                properties: {
+                  path: { type: 'string' },
+                  added: { type: 'boolean' },
+                  appended: { type: 'boolean' },
+                  rewritten: { type: 'boolean' },
+                  compressNote: { type: 'string' },
+                  error: { type: 'string' },
+                },
               },
-              render: (_args, value) => textBlock(value?.path ? `已写入 ${value.path}` : '未写入'),
+              render: (_args, value) => {
+                if (value?.error) return textBlock(`未写入：${value.error}`)
+                if (!value?.path) return textBlock('未写入')
+                if (value.added === false) return textBlock('已在记忆里，未重复写入')
+                const how = value.rewritten ? '（整体重写）' : value.appended ? '（追加）' : ''
+                return textBlock(`已写入 ${value.path}${how}${value.compressNote || ''}`)
+              },
             },
             async execute(args, exec) {
               const config = await current()
               if (!config.switches?.memory) return { path: '' }
-              const mode = config.memory?.writeMode ?? 'approve'
-              if (mode === 'off') return { path: '' }
-              const cwd = resolveCwd(tctx, exec?.agent)
-              if (!cwd) return { path: '' }
+
               const text = String(args?.text ?? '').trim()
               if (!text) return { path: '' }
-              if (args?.area === 'project') {
-                return { path: await writeProjectMemory(cwd, text) }
+
+              const isGlobal = args?.area === 'global'
+              // 全局与项目各有一套独立策略：开关 / 模式 / 详略互不影响
+              const policy = isGlobal
+                ? (config.memory?.globalWrite ?? {})
+                : (config.memory?.projectWrite ?? {})
+
+              // 开关：这一侧被关掉就完全不写
+              if (policy.enabled === false) return { path: '' }
+
+              const mode = normalizeWriteMode(policy.mode)
+              if (mode === 'off') return { path: '' }
+
+              // approve：用 DSH 的提问框真问一次。
+              // 只有真问到用户、得到同意才写；问不到（无 UI）就按拒绝处理，
+              // 宁可漏记一条，也不要在用户不知情时改全局记忆。
+              if (mode === 'approve') {
+                const ok = await askToWrite(tctx, args?.area, text)
+                if (!ok) return { path: '', declined: true }
               }
+
+              if (isGlobal) {
+                const r = await appendGlobalMemory(text)
+                if (r.path) invalidateAll(current, cachedConfig)
+                // 写入后按体积判断是否自动压缩（用户要求：每次写入后判断）
+                // 全局记忆也带上 cwd：近期日志能帮模型判断哪些全局条目还活着
+                const gcwd = resolveCwd(tctx, exec?.agent)
+                const note = r.added
+                  ? await autoCompressIfNeeded(
+                      'global', join(configDir(), 'config.json'), exec?.signal, gcwd || undefined,
+                    )
+                  : ''
+                return { path: r.path, added: r.added, compressNote: note }
+              }
+
+              // 工作区记忆，必须有工作目录
+              const cwd = resolveCwd(tctx, exec?.agent)
+              if (!cwd) return { path: '' }
+              const file = join(memoryDir(cwd), 'MEMORY.md')
+
+              // rewrite：整体重写。只有显式要求整理笔记时才该走这里，
+              // 所以要过一道防误删保护。
+              if (args?.area === 'rewrite') {
+                const guard = await guardShrink(cwd, text)
+                if (!guard.ok) {
+                  return { path: '', error: guard.reason }
+                }
+                const path = await rewriteProjectMemory(cwd, text)
+                const note = await autoCompressIfNeeded('project', file, exec?.signal, cwd)
+                return { path, rewritten: true, compressNote: note }
+              }
+
+              // project：追加到 MEMORY.md（默认安全行为）
+              if (args?.area === 'project') {
+                const path = await appendProjectMemory(cwd, text)
+                const note = await autoCompressIfNeeded('project', file, exec?.signal, cwd)
+                return { path, appended: true, compressNote: note }
+              }
+
+              // daily：追加到当天日志。日志不参与压缩 —— 它们不进自动注入，不花 token
               return { path: await appendDailyLog(cwd, text) }
             },
         }, {
@@ -478,7 +947,10 @@ export function apply(ctx) {
               const cwd = resolveCwd(tctx, exec?.agent)
               if (!cwd) return { text: '当前会话没有工作目录' }
               const days = Math.min(Math.max(Number(args?.days) || 3, 1), 14)
-              const memory = await readWorkspaceMemory(cwd, { recentDays: days })
+              // wb_recall 是「主动查历史」，与自动注入的取舍不同：
+              // 这里按天数取，且给足预算（20 KB），不会被自动注入的小预算卡住。
+              // 天数在此只作为「最多翻几天」的上限，实际裁剪交给 buildMemoryContext。
+              const memory = await readWorkspaceMemory(cwd, { budgetBytes: 20000, recentDays: days })
               if (!memory.hasAny) return { text: `工作区还没有记忆（${memoryDir(cwd)}）` }
               return { text: buildMemoryContext(memory, 20000) }
             },
@@ -497,6 +969,214 @@ export function apply(ctx) {
         }
       }
     }, `${NS}: memory tools`)
+  })
+
+  // ------------------------------------------------------- 记忆压缩指令
+  //
+  // 落点：对话里的指令（加号菜单与自动补全都能进）。
+  //
+  // 为什么不放设置页：设置页是 Client 侧，拿不到模型。
+  // 指令由 Host 执行，能直接读 config、写文件、调用 llm 与 compaction ——
+  // 而且 token 从当前会话模型扣，不需要用户额外配 key。
+  //
+  // 两个指令各压各的（用户明确要求）：
+  //   /wb-compress-global   只压全局记忆
+  //   /wb-compress-project  只压工作区 MEMORY.md
+  // 日志不参与压缩 —— 它们不进自动注入，不花 token。
+  //
+  // 依赖只声明 commands —— 它是硬依赖，拿不到就没法注册指令。
+  // compaction / agents 用 ctx.get() 可选获取：
+  //   · compaction 是抽象服务，由具体实现（如 compact-basic 行）挂载，
+  //     某些 profile 可能没装；写成硬依赖会让整个 inject 一直 pending，
+  //     结果是指令一起消失，用户点都点不到。
+  //   · 拿不到时只跳过「顺带压缩上下文」，压缩记忆本身照常工作。
+  //
+  // 教训：ctx.get() 只能取到**本作用域已声明**的服务。之前只 inject(['commands'])
+  // 却去 get('compaction')，永远拿到 undefined，于是「压完顺带压缩上下文」
+  // 一次都没生效过，只打印「宿主未提供 compaction」。
+  // 正确做法是从父作用域 ctx 取（它声明全了），而不是从注入子作用域 cctx 取。
+  ctx.inject(['commands'], (cctx) => {
+    const disposers = []
+
+    /**
+     * 压完顺带压一次对话上下文（用户要求，可在设置里关）。
+     *
+     * 注意：这会改写当前会话历史 —— 前面聊的细节会变成摘要。
+     * 所以做成配置开关，默认开但用户能关。
+     */
+    const maybeCompactContext = async (invocation, notes) => {
+      const config = await current()
+      if (config.memory?.compress?.compactContextAfter === false) {
+        notes.push('（未压缩对话上下文：设置里已关闭）')
+        return
+      }
+      const agent = ctx.get?.('agents')?.get?.(invocation.agent.id) ?? invocation.agent
+      const hit = findCompaction(ctx, agent)
+      if (!hit) {
+        // 失败时把诊断信息一起带出来，方便用户回报定位，不再只说「没有实现」
+        const diag = [
+          `agentPresets=${ctx.get?.('agentPresets') ? '有' : '无'}`,
+          `preset=${safePresetId(ctx, agent) ?? '未知'}`,
+          `host.compaction=${ctx.get?.('compaction') ? '有' : '无'}`,
+        ]
+        notes.push(`（当前 agent 组合里没有 compaction 实现，跳过上下文压缩；${diag.join('，')}）`)
+        return
+      }
+      try {
+        const r = await hit.svc.compactNow(agent, invocation.signal, invocation.commandId)
+        notes.push(r ? `已顺带压缩对话上下文（经 ${hit.via}）` : '对话无需压缩')
+      } catch (e) {
+        const msg = e?.message || String(e)
+        // runMaintenance 在 agent 非 idle 时抛这个，属于预期情形，不该报成 bug
+        if (/already has active work/.test(msg)) {
+          notes.push('（对话正在处理中，本次未压缩上下文；空闲后再执行一次即可）')
+        } else {
+          notes.push(`上下文压缩失败：${msg}`)
+        }
+      }
+    }
+
+    /** 压缩全局记忆。 */
+    disposers.push(
+      cctx.commands.register({
+        name: 'wb-compress-global',
+        description: '把全局记忆原地精简（去重、合并同类项、删过时结论），不改日志。压完按设置决定是否顺带压缩对话上下文。',
+        handler: async (invocation) => {
+          const config = await current()
+          if (!config.switches?.memory) {
+            return { kind: 'error', text: '记忆开关已关闭' }
+          }
+          const original = String(config.memory?.global ?? '')
+          if (!original.trim()) {
+            return { kind: 'error', text: '全局记忆是空的，无需压缩。' }
+          }
+          if (!worthCompressing(original)) {
+            return {
+              kind: 'success',
+              text: `全局记忆只有 ${Buffer.byteLength(original, 'utf8')} 字节，太短，压缩意义不大，已跳过。`,
+            }
+          }
+
+          const before = Buffer.byteLength(original, 'utf8')
+          // 手动指令同样用 80% 阈值标准，与自动压缩保持一致
+          const limit = Number(config.memory?.compress?.autoGlobalBytes ?? 0)
+          const target = limit > 0 ? Math.floor(limit * 0.8) : Math.floor(before * 0.5)
+
+          // 取当前工作区的近期日志，作为「哪些全局条目还活着」的判断依据
+          let gcwd
+          try {
+            const agent = ctx.get?.('agents')?.get?.(invocation.agent.id) ?? invocation.agent
+            gcwd = resolveCwd(cctx, agent) || undefined
+          } catch {
+            gcwd = undefined
+          }
+
+          const res = await compressToTarget('global', original, config, invocation.signal, target, gcwd)
+          if (!res.ok) return { kind: 'error', text: `压缩失败：${res.error}` }
+
+          const after = res.after
+          if (after >= before) {
+            return {
+              kind: 'success',
+              text: `压缩后没有变小（${before} → ${after} 字节），保持原样未写入。`
+            }
+          }
+
+          // 写回配置文件
+          const next = { ...config, memory: { ...config.memory, global: res.text } }
+          await saveConfig(next)
+          invalidateAll(current, cachedConfig)
+
+          const notes = [`全局记忆：${before} → ${after} 字节（省 ${before - after}）`]
+          if (res.passes === 2) notes.push('（二次压缩）')
+          if (res.fellBack) notes.push('（模型不可用，已退回规则压缩）')
+          if (limit > 0 && after > target) {
+            notes.push(`未达目标 ${target} 字节（阈值 ${limit} 的 80%），内容可能已难以再压缩`)
+          }
+          if (res.stats?.removed) {
+            const d = res.stats.removed
+            notes.push(`去掉重复行 ${d.lines}、空行 ${d.blanks}、分隔线 ${d.rules}、重复标题 ${d.dupHeadings}`)
+          }
+          await maybeCompactContext(invocation, notes)
+          return { kind: 'success', text: notes.join('\n') }
+        },
+      }),
+    )
+
+    /** 压缩项目 MEMORY.md。 */
+    disposers.push(
+      cctx.commands.register({
+        name: 'wb-compress-project',
+        description: '把当前工作区的 MEMORY.md 原地精简（不是把日志合并进来），不改日志文件。压完按设置决定是否顺带压缩对话上下文。',
+        handler: async (invocation) => {
+          const config = await current()
+          if (!config.switches?.memory) {
+            return { kind: 'error', text: '记忆开关已关闭' }
+          }
+          const agent = ctx.get?.('agents')?.get?.(invocation.agent.id) ?? invocation.agent
+          const cwd = resolveCwd(cctx, agent)
+          if (!cwd) {
+            return { kind: 'error', text: '当前会话没有工作目录，无法定位 MEMORY.md。' }
+          }
+          const file = join(memoryDir(cwd), 'MEMORY.md')
+          let original = ''
+          try {
+            original = readFileSync(file, 'utf8')
+          } catch {
+            return { kind: 'error', text: `没有找到 ${file}，无需压缩。` }
+          }
+          if (!worthCompressing(original)) {
+            return {
+              kind: 'success',
+              text: `MEMORY.md 只有 ${Buffer.byteLength(original, 'utf8')} 字节，太短，压缩意义不大，已跳过。`,
+            }
+          }
+
+          const before = Buffer.byteLength(original, 'utf8')
+          // 手动指令同样用 80% 阈值标准，与自动压缩保持一致
+          const limit = Number(config.memory?.compress?.autoProjectBytes ?? 0)
+          const target = limit > 0 ? Math.floor(limit * 0.8) : Math.floor(before * 0.5)
+
+          const res = await compressToTarget('project', original, config, invocation.signal, target, cwd)
+          if (!res.ok) return { kind: 'error', text: `压缩失败：${res.error}` }
+
+          const after = res.after
+          if (after >= before) {
+            return {
+              kind: 'success',
+              text: `压缩后没有变小（${before} → ${after} 字节），保持原样未写入。`,
+            }
+          }
+
+          if (!writeWithBackup(file, res.text)) {
+            return { kind: 'error', text: `写入失败：${file}` }
+          }
+
+          const notes = [`MEMORY.md：${before} → ${after} 字节（省 ${before - after}）`, `已备份为 ${file}.bak`]
+          if (res.passes === 2) notes.push('（二次压缩）')
+          if (res.fellBack) notes.push('（模型不可用，已退回规则压缩）')
+          if (limit > 0 && after > target) {
+            notes.push(`未达目标 ${target} 字节（阈值 ${limit} 的 80%），内容可能已难以再压缩`)
+          }
+          if (res.stats?.removed) {
+            const d = res.stats.removed
+            notes.push(`去掉重复行 ${d.lines}、空行 ${d.blanks}、分隔线 ${d.rules}、重复标题 ${d.dupHeadings}`)
+          }
+          await maybeCompactContext(invocation, notes)
+          return { kind: 'success', text: notes.join('\n') }
+        },
+      }),
+    )
+
+    cctx.effect(() => () => {
+      for (const d of disposers) {
+        try {
+          d()
+        } catch {
+          // 忽略
+        }
+      }
+    })
   })
 
   // ------------------------------------------------------- 设置 HTTP 桥
@@ -563,6 +1243,59 @@ function resolveCwd(ctx, agent) {
     // 服务不可用
   }
   return null
+}
+
+/**
+ * 找到真正能用的 compaction 实现。
+ *
+ * 为什么不能只 `ctx.get('compaction')`：
+ *   官方 agent-preset 会把 compaction 放进 `cordis:group` 并 `isolate: compaction`。
+ *   isolate 之后组内的服务对组外不可见 —— 于是 Host 层 `ctx.get('compaction')`
+ *   永远是 undefined，哪怕进程里明明装好了 compaction-basic。
+ *   官方注解写得很直接：组外的普通 Context 查找（**包括 agent.ctx**）
+ *   仍然选择 Host realm —— "it does not change ordinary service lookup" ——
+ *   只有 `agentPresets.serviceFor()` 会去查那份保留的组合。
+ *
+ * 所以顺序是：先问 agentPresets（唯一能穿透隔离的正路），
+ * 再退回 agent.ctx / 父 ctx（profile 没做预设隔离时够用）。
+ *
+ * 每层都做类型检查，拿到没有 compactNow 的东西等于没拿到。
+ */
+function findCompaction(ctx, agent) {
+  const usable = (svc, via) =>
+    (svc && typeof svc.compactNow === 'function' ? { svc, via } : null)
+
+  // 1. 穿透 preset 隔离组的正路
+  try {
+    const hit = usable(ctx.get?.('agentPresets')?.serviceFor?.(agent, 'compaction'), 'preset')
+    if (hit) return hit
+  } catch {
+    // serviceFor 在 agent 未绑定 preset 时会抛，忽略
+  }
+
+  // 2. agent 自己的作用域（未做隔离的 profile）
+  try {
+    const hit = usable(agent?.ctx?.get?.('compaction'), 'agent.ctx')
+    if (hit) return hit
+  } catch {
+    // ignore
+  }
+
+  // 3. Host 父作用域
+  try {
+    return usable(ctx.get?.('compaction'), 'host')
+  } catch {
+    return null
+  }
+}
+
+/** 读当前 agent 绑定的 preset id，仅用于诊断文案，拿不到就返回 null。 */
+function safePresetId(ctx, agent) {
+  try {
+    return ctx.get?.('agentPresets')?.presetForSession?.(agent?.session) ?? null
+  } catch {
+    return null
+  }
 }
 
 function writeJson(res, status, body) {
