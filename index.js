@@ -41,6 +41,7 @@ import {
   buildWritePolicyText,
 } from './lib/prompt.js'
 import { normalizeWriteMode } from './lib/memory-level.js'
+import { redactSensitive, describeRedaction } from './lib/redact.js'
 import {
   compressByRules,
   buildCompressPrompt,
@@ -615,8 +616,16 @@ export function apply(ctx) {
 
                 // 预算只算一次，读取与组装共用同一个值：
                 // 如果读取用 A、组装再用 B，实际注入量就说不清了。
+                const injectMode = config.memory?.injectMode === 'guide' ? 'guide' : 'full'
                 const budget = config.memory?.residentBudgetBytes ?? 4000
-                const memory = readWorkspaceMemorySync(cwdCache, { budgetBytes: budget })
+
+                // guide 模式下不读正文 —— 这是它省 token 的根本原因：
+                // 不管攒了多久日志，每轮固定只注入那段说明书。
+                // 也就不必读盘，省掉一次 IO。
+                const memory = injectMode === 'guide'
+                  ? { project: '', recent: [], hasAny: false, dir: memoryDir(cwdCache) }
+                  : readWorkspaceMemorySync(cwdCache, { budgetBytes: budget })
+
                 return buildWorkspaceMemorySection(
                   cwdCache,
                   memory,
@@ -625,6 +634,10 @@ export function apply(ctx) {
                   0,
                   // 工作区记忆用项目侧的详略档位（全局那套只影响全局记忆）
                   config.memory?.projectWrite?.level,
+                  {
+                    mode: injectMode,
+                    writeLimitChars: config.memory?.memoryWriteLimitChars ?? 3000,
+                  },
                 )
               } catch {
                 // 提示词装配绝不能因为记忆读盘失败而整体失败
@@ -841,6 +854,7 @@ export function apply(ctx) {
                   appended: { type: 'boolean' },
                   rewritten: { type: 'boolean' },
                   compressNote: { type: 'string' },
+                  redactNote: { type: 'string' },
                   error: { type: 'string' },
                 },
               },
@@ -849,15 +863,33 @@ export function apply(ctx) {
                 if (!value?.path) return textBlock('未写入')
                 if (value.added === false) return textBlock('已在记忆里，未重复写入')
                 const how = value.rewritten ? '（整体重写）' : value.appended ? '（追加）' : ''
-                return textBlock(`已写入 ${value.path}${how}${value.compressNote || ''}`)
+                return textBlock(`已写入 ${value.path}${how}${value.redactNote || ''}${value.compressNote || ''}`)
               },
             },
             async execute(args, exec) {
               const config = await current()
               if (!config.switches?.memory) return { path: '' }
 
-              const text = String(args?.text ?? '').trim()
+              let text = String(args?.text ?? '').trim()
               if (!text) return { path: '' }
+
+              // 写入时脱敏（用户要求）。必须在最前面做，理由有三：
+              //   1. approve 模式下，用户确认时看到的应该是**脱敏后**的内容 ——
+              //      否则等于给了一个「确认把密钥写进去」的机会；
+              //   2. 脱敏后再落盘，密钥从来不进文件，也就不进 git、不进压缩；
+              //   3. 自动压缩、注入、回读全都基于磁盘内容，源头干净后面就都干净。
+              // 关掉开关时完全跳过，不做任何替换。
+              let redactNote = ''
+              if (config.memory?.redactOnWrite !== false) {
+                const red = redactSensitive(text, {
+                  maskPhone: config.memory?.redactMaskPhone !== false,
+                  maskEmail: config.memory?.redactMaskEmail !== false,
+                })
+                if (red.total > 0) {
+                  text = red.text
+                  redactNote = describeRedaction(red.hits)
+                }
+              }
 
               const isGlobal = args?.area === 'global'
               // 全局与项目各有一套独立策略：开关 / 模式 / 详略互不影响
@@ -890,7 +922,7 @@ export function apply(ctx) {
                       'global', join(configDir(), 'config.json'), exec?.signal, gcwd || undefined,
                     )
                   : ''
-                return { path: r.path, added: r.added, compressNote: note }
+                return { path: r.path, added: r.added, compressNote: note, redactNote }
               }
 
               // 工作区记忆，必须有工作目录
@@ -907,18 +939,18 @@ export function apply(ctx) {
                 }
                 const path = await rewriteProjectMemory(cwd, text)
                 const note = await autoCompressIfNeeded('project', file, exec?.signal, cwd)
-                return { path, rewritten: true, compressNote: note }
+                return { path, rewritten: true, compressNote: note, redactNote }
               }
 
               // project：追加到 MEMORY.md（默认安全行为）
               if (args?.area === 'project') {
                 const path = await appendProjectMemory(cwd, text)
                 const note = await autoCompressIfNeeded('project', file, exec?.signal, cwd)
-                return { path, appended: true, compressNote: note }
+                return { path, appended: true, compressNote: note, redactNote }
               }
 
               // daily：追加到当天日志。日志不参与压缩 —— 它们不进自动注入，不花 token
-              return { path: await appendDailyLog(cwd, text) }
+              return { path: await appendDailyLog(cwd, text), redactNote }
             },
         }, {
           when: () => cachedConfig().switches?.memory !== false,

@@ -989,6 +989,98 @@ window.__ModuleLoader__.load({
               `约 ${Math.round((memory.residentBudgetBytes ?? 4000) / 2)} 汉字`),
           )),
 
+        // ---- 注入方式：对齐 WorkBuddy 的两档 ----
+        //
+        // WorkBuddy 的做法是只注入一段固定说明书（约 1.5KB），
+        // 记忆内容留给模型自己按需读文件。好处是 token 恒定、容量无上限；
+        // 代价是每轮可能多一次工具往返。
+        // 我们默认保留「全文注入」，因为量小时更快；两种都留着让人选。
+        h(Field, {
+          label: '记忆注入方式',
+          hint: '全文注入：把 MEMORY.md 与近期日志直接放进上下文，模型不用读文件就能用（更快）。'
+            + '说明书：只告诉模型记忆在哪、怎么用，内容由它自己按需读取'
+            + '（token 恒定，记忆再长也不涨）。',
+        },
+          h('select', {
+            className: 'wbb-select',
+            value: memory.injectMode === 'guide' ? 'guide' : 'full',
+            onChange: (e) => patch((c) => ({
+              ...c,
+              memory: { ...c.memory, injectMode: e.target.value },
+            })),
+          },
+            h('option', { value: 'full' }, '全文注入（推荐，记忆量小时更快）'),
+            h('option', { value: 'guide' }, '说明书（token 恒定，适合长期积累）'),
+          )),
+        // 注入预算只在 full 模式下起作用，guide 模式不读正文。
+        // 但仍显示，切换回来时不用重新设。
+        h(Field, {
+          label: 'MEMORY.md 单次写入上限（字符）',
+          hint: '说明书里会把这个数字告诉模型，防止它一次往 MEMORY.md 里灌太多。'
+            + '填 0 表示不设上限。',
+        },
+          h('div', { className: 'wbb-row' },
+            h('input', {
+              className: 'wbb-input',
+              type: 'number',
+              min: 0,
+              max: 50000,
+              step: 500,
+              value: memory.memoryWriteLimitChars ?? 3000,
+              onChange: (e) => patch((c) => ({
+                ...c,
+                memory: {
+                  ...c.memory,
+                  memoryWriteLimitChars: Math.max(0, Number(e.target.value) || 0),
+                },
+              })),
+            }),
+            h('span', { className: 'wbb-hint' }, '字符'),
+          )),
+
+        // ---- 写入脱敏 ----
+        // 记忆是明文 Markdown，写进去就一直跟着走。密钥落盘比事后过滤更难补救，
+        // 所以在写入前就替换掉。
+        h(Field, {
+          label: '写入时脱敏',
+          hint: '写记忆前把 API key、密码、私钥、token 等替换成 <redacted:类型> 占位符，'
+            + '避免凭据随记忆一起被注入和推到 git。',
+        },
+          h('div', { className: 'wbb-row' },
+            h(Switch, {
+              checked: memory.redactOnWrite !== false,
+              onChange: (v) => patch((c) => ({
+                ...c,
+                memory: { ...c.memory, redactOnWrite: v },
+              })),
+              label: '写入时脱敏',
+            }),
+            h('span', { className: 'wbb-hint' },
+              memory.redactOnWrite !== false ? '开启' : '关闭'),
+          )),
+        memory.redactOnWrite !== false
+          ? h('div', { className: 'wbb-row' },
+              h(Switch, {
+                checked: memory.redactMaskPhone !== false,
+                onChange: (v) => patch((c) => ({
+                  ...c,
+                  memory: { ...c.memory, redactMaskPhone: v },
+                })),
+                label: '手机号也脱敏',
+              }),
+              h('span', { className: 'wbb-hint' }, '手机号'),
+              h(Switch, {
+                checked: memory.redactMaskEmail !== false,
+                onChange: (v) => patch((c) => ({
+                  ...c,
+                  memory: { ...c.memory, redactMaskEmail: v },
+                })),
+                label: '邮箱也脱敏',
+              }),
+              h('span', { className: 'wbb-hint' }, '邮箱'),
+            )
+          : null,
+
         // ---- 压缩设置 ----
         // 压缩是「原地瘦身」：全局记忆压全局记忆，MEMORY.md 压自己，各压各的。
         // 日志不参与 —— 它们按预算从最新往回读，旧的根本不进上下文。
